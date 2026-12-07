@@ -306,7 +306,48 @@ PY
 The brand red is `#FF6C50`. The interface accent is deliberately a different,
 quieter colour so it does not compete with the category colours on the grid.
 
-## Backups and version history
+## Version history
+
+Every save is kept as a version in the database, so a mistake can be rolled
+back without waiting for a nightly backup. Signed-in editors see a **History**
+button in the toolbar.
+
+- Each save is one version, named after what was clicked ("Cancel 3 dates ·
+  AMP Lessons"), with the time and the account that made it. Expand a version
+  to see every record it touched.
+- **Restore** puts all reservations, changes and rooms back exactly as they were
+  right after that version. It asks first and says how many later saves will be
+  rolled back.
+- Nothing is ever erased. The restore itself becomes the newest version, so a
+  restore made by mistake is reversed by restoring the version just below it.
+- The weekly class schedule compiled into `index.html` is not part of it; that
+  is recovered with git, as before.
+
+How it works: `history.sql` adds a `change_log` table and a trigger on
+`rooms`, `exceptions` and `reservations` that records every insert, edit and
+delete with the record before and after. Because the trigger is in Postgres,
+changes made by `restore.py` or in the SQL editor are captured too (they show as
+"Change made outside the calendar page"). The page tags each save with a group
+id and label in request headers so a multi-date save stays one version.
+`restore_to(n)` rolls every record back to its state after change `n`. Only
+signed-in editors can read the log or restore, and nobody can edit the log.
+
+**Setup, once:** open the Supabase project, go to **SQL Editor**, paste the
+whole of `history.sql`, and run it. It is safe to run again. It also records a
+"Starting point" version of everything as it stands, which is the oldest point
+you can restore to.
+
+The log grows by one small row per changed record. To trim it after a term:
+
+```sql
+delete from public.change_log where changed_at < now() - interval '1 year';
+```
+
+Trimming moves the oldest restorable point forward; versions older than what is
+left can no longer be restored from the panel (the nightly backups still have
+them).
+
+## Nightly backups
 
 A GitHub Action runs every night at about 4am Los Angeles time and saves the
 database to `backups/` as an Excel workbook. It needs no secrets: it reads with
