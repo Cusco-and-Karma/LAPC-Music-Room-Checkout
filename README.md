@@ -239,19 +239,39 @@ term never loses them.
 
 ---
 
-## Each new term
+## Terms
 
-The weekly schedule is compiled into `index.html`, so a new term means
-re-importing it along with the term's dates:
+The calendar holds several terms at once, each with its own dates and weekly
+schedule, so it moves from one to the next on its own. They live in
+`index.html`, in the `DATA` constant: `terms` lists each term's name and dates
+(and an optional note), and every weekly block names its term. A block can
+also meet on only part of its term with `from` / `to`.
+
+Currently loaded:
+
+| Term | Dates | What's on the grid |
+|---|---|---|
+| Fall 2026 | Aug 31 to Dec 20 | Regular classes through Dec 13. Final exams Dec 14 to 18, from the Fall 2026 Final Examination Schedule. AMP lessons, accompanist hours, office hours and Encore continue through Dec 20. |
+| Winter 2027 | Jan 4 to Feb 7 | Nothing: no in-person Music classes. The grid says so. |
+| Spring 2027 | Feb 8 to Jun 7 | In-person Music classes from the LACCD class search (online, TBA and off-campus sections left out). Combined sections share one block, and a lecture and its lab back to back are one block. |
+
+Outside every term the grid says it is between terms and names the next one.
+
+### Adding a term from the department spreadsheet
 
 ```bash
 python3 import_schedule.py "2027 - SPRING - LAPC-MUSIC - Class Schedule - Master.xlsx" \
     --term "Spring 2027" --start 2027-02-08 --end 2027-06-07
 ```
 
-`--start` is the first day of instruction and `--end` the last. Outside those
-dates the grid shows no classes, which is intended: the weekly pattern only
-means something during the term. Rooms can still be checked out year-round.
+This replaces only the named term's blocks (adding the term if it is new) and
+leaves the others alone. `--start` and `--end` are needed for a new term and
+optional for one already loaded. Block ids get the term as a prefix so they
+never collide across terms.
+
+Re-importing a term gives its blocks new ids, so per-date changes already made
+to that term's blocks (a cancelled date, a moved lesson) no longer attach to
+anything. Import before people start editing the term, or expect to redo them.
 
 Then commit and push:
 
@@ -261,11 +281,8 @@ git add -A && git commit -m "Spring 2027 schedule" && git push
 
 GitHub Pages redeploys on its own, usually within a minute.
 
-Checkouts and per-date changes live in Supabase, not in these files, so
-re-importing never disturbs them.
-
-Leave off `--term/--start/--end` to refresh the schedule without moving the
-term — useful mid-semester when the master spreadsheet changes.
+Checkouts live in Supabase, not in these files, so importing never disturbs
+them.
 
 The importer expects the spreadsheet's existing layout: one sheet per weekday,
 rooms across row 3, five-minute rows from 8:00 in row 4, and colour-coded

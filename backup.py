@@ -50,10 +50,27 @@ def fetch(url, key, table):
         return json.loads(r.read().decode())
 
 
-def baseline():
-    """The weekly class schedule compiled into the page."""
+def baseline(today=None):
+    """The weekly class schedule compiled into the page, narrowed to one term.
+
+    The page can hold several terms; the backup shows the one in session, or
+    the next one to start, or the last one. A block that only meets part of
+    the term (Fall classes stop for finals; the exams meet one week) is shown
+    if it meets this week or later. Returns the data and (name, start, end)."""
     m = re.search(r"const DATA = (\{.*?\});", (HERE / "index.html").read_text(), re.S)
-    return json.loads(m.group(1))
+    data = json.loads(m.group(1))
+    terms = sorted(data.get("terms") or [], key=lambda t: t["start"])
+    if not terms:
+        return data, None
+    today = today or dt.date.today().isoformat()
+    term = (next((t for t in terms if t["start"] <= today <= t["end"]), None)
+            or next((t for t in terms if t["start"] > today), None) or terms[-1])
+    week_end = (dt.date.fromisoformat(max(today, term["start"])) + dt.timedelta(days=6)).isoformat()
+    keep = [b for b in data["baseline"]
+            if b.get("term", term["name"]) == term["name"]
+            and (b.get("to") or term["end"]) >= max(today, term["start"])
+            and (b.get("from") or term["start"]) <= week_end]
+    return dict(data, baseline=keep), (term["name"], term["start"], term["end"])
 
 
 def to_min(hm):
@@ -188,7 +205,8 @@ def main():
 
     url, key, term = config()
     rows = {t: fetch(url, key, t) for t in TABLES}
-    data = baseline()
+    data, page_term = baseline()
+    term = page_term or term
     taken = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
 

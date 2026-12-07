@@ -9,10 +9,12 @@ booking it is, and the text carries its real start and end times.
     python3 import_schedule.py "2027 - SPRING - LAPC-MUSIC - Class Schedule - Master.xlsx" \
         --term "Spring 2027" --start 2027-02-08 --end 2027-06-07
 
-Rewrites the DATA constant in index.html, and the term in config.js when
---term/--start/--end are given. Commit and push to deploy. Checkouts and
-per-date changes live in Supabase, not in these files, so re-seeding
-leaves them untouched.
+The page holds several terms. This replaces the named term's weekly blocks
+(adding the term if it is new) and leaves every other term alone, so Fall can
+stay on the calendar while Spring is loaded. --start/--end are needed for a
+new term and optional for one already there. Commit and push to deploy.
+Checkouts and per-date changes live in Supabase, not in these files, so
+re-seeding leaves them untouched.
 """
 import argparse, json, re, sys, unicodedata, pathlib
 import openpyxl
@@ -150,29 +152,33 @@ def shape(rooms_order, raw):
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
-def update_term(name, start, end):
-    """Point config.js at the new term. All three values are required together."""
-    cfg = pathlib.Path(__file__).with_name("config.js")
-    text = cfg.read_text()
-    new = f'term: {{name: "{name}", start: "{start}", end: "{end}"}}'
-    text, n = re.subn(r"term:\s*\{[^}]*\}", lambda _: new, text, count=1)
-    if not n:
-        sys.exit("Could not find the term entry in config.js.")
-    cfg.write_text(text)
-    print(f"Term set to {name} ({start} to {end}).")
+
+def merge(current, imported, name, start, end):
+    """Put the imported blocks in as term `name`, replacing only that term."""
+    terms = [t for t in current.get("terms") or []]
+    old = next((t for t in terms if t["name"] == name), None)
+    if not old and not (start and end):
+        sys.exit(f"{name!r} is a new term, so --start and --end are needed.")
+    term = dict(old or {}, name=name, start=start or old["start"], end=end or old["end"])
+    terms = sorted([t for t in terms if t["name"] != name] + [term], key=lambda t: t["start"])
+    prefix = slug(name) + "-"
+    blocks = [dict(b, id=prefix + b["id"], term=name) for b in imported["baseline"]]
+    kept = [b for b in current.get("baseline", []) if b.get("term") != name]
+    rooms = list(current.get("rooms", []))
+    rooms += [r for r in imported["rooms"] if r not in rooms]
+    return {"rooms": rooms, "terms": terms, "baseline": kept + blocks}, term
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Re-seed room-checkout from a Class Schedule workbook.")
     ap.add_argument("workbook", help="path to the .xlsx master schedule")
-    ap.add_argument("--term",  help='term name, e.g. "Spring 2027"')
-    ap.add_argument("--start", help="first day of instruction, YYYY-MM-DD")
-    ap.add_argument("--end",   help="last day of instruction, YYYY-MM-DD")
+    ap.add_argument("--term",  required=True, help='term name, e.g. "Spring 2027"')
+    ap.add_argument("--start", help="first day of the term, YYYY-MM-DD (needed for a new term)")
+    ap.add_argument("--end",   help="last day of the term, YYYY-MM-DD (needed for a new term)")
     args = ap.parse_args()
 
-    term_args = [args.term, args.start, args.end]
-    if any(term_args) and not all(term_args):
-        sys.exit("Pass --term, --start and --end together, or none of them.")
+    if bool(args.start) != bool(args.end):
+        sys.exit("Pass --start and --end together.")
     for d in (args.start, args.end):
         if d and not DATE_RE.match(d):
             sys.exit(f"Dates must look like 2027-02-08, not {d!r}.")
@@ -180,18 +186,17 @@ if __name__ == "__main__":
         sys.exit("The end date is before the start date.")
 
     src = args.workbook
-    data = shape(*extract(src))
+    imported = shape(*extract(src))
     page = pathlib.Path(__file__).with_name("index.html")
     html = page.read_text()
-    new = "const DATA = " + json.dumps(data, separators=(",", ":")) + ";"
+    current = json.loads(re.search(r"const DATA = (\{.*?\});", html, re.S).group(1))
+    data, term = merge(current, imported, args.term, args.start, args.end)
+    new = "const DATA = " + json.dumps(data, separators=(",", ":"), ensure_ascii=False) + ";"
     html, n = re.subn(r"const DATA = \{.*?\};", lambda _: new, html, count=1, flags=re.S)
     if not n:
         sys.exit("Could not find the DATA constant in index.html.")
     page.write_text(html)
-    print(f"{len(data['baseline'])} blocks across {len(data['rooms'])} rooms from {src}")
-    print(f"Updated {page}.")
-    if args.term:
-        update_term(args.term, args.start, args.end)
-    else:
-        print("Term dates unchanged. Pass --term/--start/--end to move them.")
-    print("Commit and push to deploy.")
+    print(f"{len(imported['baseline'])} blocks for {term['name']} "
+          f"({term['start']} to {term['end']}) from {src}")
+    print(f"Terms on the calendar: {', '.join(t['name'] for t in data['terms'])}")
+    print(f"Updated {page}. Commit and push to deploy.")
