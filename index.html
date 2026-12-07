@@ -345,6 +345,19 @@ input[type=text]::placeholder{color:var(--ink-3)}
 .empty{padding:22px;text-align:center;color:var(--ink-3);font-size:12.5px;
   border:1px dashed var(--line-2);border-radius:var(--r)}
 .hidden{display:none !important}
+/* version history */
+.ver{background:var(--surface);padding:10px 12px;display:flex;flex-direction:column;gap:6px}
+.ver.now{background:var(--accent-soft)}
+.ver-top{display:flex;gap:10px;align-items:flex-start;justify-content:space-between}
+.ver-top .m{flex:1;min-width:0}
+.ver-top .m b{display:block;font-size:12.5px;font-weight:700;overflow-wrap:anywhere}
+.ver-top .m span{display:block;font-size:11.5px;color:var(--ink-3);font-family:var(--font-m)}
+.ver-top .btn{flex:none;font-size:12px;padding:4px 9px}
+.ver details summary{cursor:pointer;font-size:12px;color:var(--ink-2)}
+.ver details summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.ver ul{margin:6px 0 0;padding-left:18px;font-size:12px;color:var(--ink-2);display:flex;flex-direction:column;gap:3px}
+.ver .tag{display:inline-block;font-size:10.5px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;
+  color:var(--accent);margin-right:6px}
 .signin{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%) scale(.97);z-index:210;
   width:min(370px,calc(100vw - 32px));background:var(--surface);border:1px solid var(--line-2);
   border-radius:12px;box-shadow:var(--shadow-lg);padding:22px;opacity:0;pointer-events:none;
@@ -508,6 +521,7 @@ input[type=text]::placeholder{color:var(--ink-3)}
   <button class="btn" id="findBtn">Find a room</button>
   <button class="btn" id="roomsBtn">Rooms</button>
   <button class="btn" id="openChanges">Changes <span id="chgCount" class="mono"></span></button>
+  <button class="btn hidden" id="historyBtn" title="Every saved version of the calendar, with restore">History</button>
   <button class="btn hidden" id="undoBtn">Undo</button>
   <button class="btn" id="exportBtn">Export</button>
   <button class="btn primary hidden" id="newBtn">+ Reserve a Room</button>
@@ -2264,6 +2278,7 @@ document.addEventListener("click", e=>{
     : !drawer.classList.contains("on") ? ""
     : (f && f.value.trim()) || [document.getElementById("dTitle").textContent, when].filter(Boolean).join(", ");
   undoLabel = [b.textContent.trim().replace(/\s+/g," "), ctx].filter(Boolean).join(" · ");
+  newChangeTag(undoLabel);
 }, true);
 
 function paintUndo(){
@@ -2294,6 +2309,7 @@ async function undoLast(){
       `and undoing will replace that newer change too.` : "");
   if (!confirm(ask)) return;
   closeDrawer();
+  newChangeTag("Undo · " + g.label);
   const raw = state.db.raw;
   for (let i = g.writes.length - 1; i >= 0; i--){
     const w = g.writes[i];
@@ -2318,6 +2334,209 @@ document.addEventListener("keydown", e=>{
   if (!undoStack.length || !state.canEdit) return;
   e.preventDefault(); undoLast();
 });
+
+/* ---------- version history ----------
+   The database keeps every change in change_log (see history.sql), written by
+   a trigger, so nothing depends on this browser. Each save here is tagged with
+   a group id and the same label Undo uses, sent as request headers, so a save
+   that touches nine dates is one version. Restoring calls restore_to(), which
+   puts every record back as it was right after the chosen version; the restore
+   is logged as a version of its own, so it can be rolled back the same way. */
+let changeTag = null;
+function newChangeTag(label){
+  const id = (window.crypto && crypto.randomUUID) ? crypto.randomUUID()
+    : Date.now().toString(36) + Math.random().toString(36).slice(2);
+  changeTag = {id, label: label || "Change"};
+}
+// headers have to be plain ASCII, so the label travels percent-encoded
+function taggedFetch(input, init){
+  init = init || {};
+  const method = (init.method || "GET").toUpperCase();
+  const url = typeof input === "string" ? input : (input && input.url) || "";
+  if (method !== "GET" && method !== "HEAD" && url.includes("/rest/v1/")){
+    if (!changeTag) newChangeTag("Change");
+    const h = new Headers(init.headers || {});
+    h.set("x-change-group", changeTag.id);
+    h.set("x-change-label", encodeURIComponent(changeTag.label.slice(0, 200)));
+    init = {...init, headers: h};
+  }
+  return fetch(input, init);
+}
+
+const HIST_PAGE = 400;
+let histRows = [], histMore = false, histBusy = false;
+
+function decodeLabel(s){ if (!s) return ""; try { return decodeURIComponent(s); } catch(e){ return s; } }
+function histName(row){
+  const d = row.new_data || row.old_data || {};
+  if (row.tbl === "reservations"){
+    const when = d.dateStart ? (d.dateEnd && d.dateEnd !== d.dateStart
+      ? `${shortDate(d.dateStart)} to ${shortDate(d.dateEnd)}` : shortDate(d.dateStart)) : "";
+    const rooms = Array.isArray(d.rooms) ? d.rooms.join(", ") : (d.room || "");
+    return [d.title || "Reservation", rooms, when].filter(Boolean).join(" · ");
+  }
+  if (row.tbl === "exceptions")
+    return [d.title || baseTitle(d.baseId), d.date ? shortDate(d.date) : ""].filter(Boolean).join(" · ");
+  if (row.tbl === "rooms") return "Room " + (d.name || row.row_id);
+  return row.row_id;
+}
+function histVerb(row){
+  const o = row.old_data || {}, n = row.new_data || {};
+  if (row.tbl === "rooms") return row.op === "insert" ? "Added" : row.op === "delete" ? "Removed" : "Edited";
+  if (row.tbl === "exceptions"){
+    if (row.op === "delete") return "Back to the schedule";
+    if (n.status === "cancelled" && o.status !== "cancelled") return "Cancelled";
+    if (n.status === "moved") return "Moved";
+    return "Changed";
+  }
+  if (row.op === "insert") return "Reserved";
+  if (row.op === "delete") return "Deleted";
+  if (n.cancelled && !o.cancelled) return "Cancelled";
+  if (!n.cancelled && o.cancelled) return "Restored";
+  return "Edited";
+}
+// one version per save; writes made outside the page (no tag) are grouped by
+// who made them and when, a few seconds apart at most
+function histVersions(rows){
+  const asc = rows.slice().sort((a,b)=> a.id - b.id);
+  const out = [], byGroup = new Map();
+  for (const r of asc){
+    const at = Date.parse(r.changed_at);
+    let v = byGroup.get(r.group_id);
+    if (!v && r.group_id.startsWith("tx")){
+      const last = out[out.length-1];
+      if (last && last.untagged && last.by === r.changed_by && at - last.lastAt < 5000) v = last;
+    }
+    if (!v){
+      v = {key: r.group_id, label: decodeLabel(r.label), by: r.changed_by, firstAt: at, lastAt: at,
+           untagged: r.group_id.startsWith("tx"), baseline: r.group_id === "baseline", rows: []};
+      out.push(v);
+    }
+    byGroup.set(r.group_id, v);
+    v.rows.push(r); v.lastAt = Math.max(v.lastAt, at);
+    v.lastId = Math.max(v.lastId || 0, r.id);
+  }
+  return out.sort((a,b)=> b.lastId - a.lastId);
+}
+async function histLoad(older){
+  if (!sb || histBusy) return;
+  histBusy = true;
+  let q = sb.from("change_log")
+    .select("id,changed_at,group_id,label,changed_by,tbl,row_id,op,old_data,new_data")
+    .order("id", {ascending:false}).limit(HIST_PAGE);
+  if (older && histRows.length) q = q.lt("id", Math.min(...histRows.map(r=>r.id)));
+  const {data, error} = await q;
+  histBusy = false;
+  if (error) throw error;
+  histRows = older ? histRows.concat(data) : data;
+  histMore = data.length === HIST_PAGE;
+}
+
+async function openHistory(){
+  if (!state.canEdit){ openSignin(); return; }
+  openDrawer("Version history", "Loading…", `<div class="empty" role="status">Loading saved versions…</div>`, "", {untracked:true});
+  try { await histLoad(false); }
+  catch(e){
+    const missing = /change_log|restore_to|does not exist|schema cache/i.test(e.message || "");
+    document.getElementById("dSub").textContent = "";
+    document.getElementById("dBody").innerHTML = `<div class="note warn" role="alert">${missing
+      ? "Version history isn't set up in the database yet. Run <strong>history.sql</strong> once in the Supabase SQL Editor, then reopen this panel."
+      : "Could not load the version history: " + esc(e.message || "unknown error") + ". If you've been signed in for a long time, sign out and back in."}</div>`;
+    return;
+  }
+  paintHistory();
+}
+function paintHistory(){
+  const vers = histVersions(histRows);
+  // a "load older" page can end partway through a save; drop the cut-off
+  // version rather than offering to restore to half of it
+  if (histMore && vers.length > 1) vers.pop();
+  document.getElementById("dSub").textContent = vers.length
+    ? `${vers.length}${histMore ? "+" : ""} saved version${vers.length === 1 ? "" : "s"}` : "";
+
+  const intro = `<div class="note">Every save is kept as a version. <strong>Restore</strong> puts all
+    reservations, changes and rooms back the way they were right after that save. Nothing is
+    erased: the restore becomes the newest version, so if it was a mistake, restore the version
+    just below it. The weekly class schedule from the spreadsheet is not affected.</div>`;
+
+  if (!vers.length){
+    document.getElementById("dBody").innerHTML = intro +
+      `<div class="empty">No versions yet. The first save after history was turned on will appear here.</div>`;
+    return;
+  }
+
+  const verHtml = (v, i) => {
+    const when = fmtStamp(v.lastAt);
+    const title = v.baseline ? "Starting point" : (v.label || (v.untagged ? "Change made outside the calendar page" : "Change"));
+    const who = v.by && !/^(postgres|authenticator|supabase_admin)$/.test(v.by) ? v.by : (v.untagged || v.baseline ? "database" : "");
+    const items = v.rows.slice().sort((a,b)=>a.id-b.id).map(r =>
+      `<li><span class="tag">${esc(histVerb(r))}</span>${esc(histName(r))}</li>`).join("");
+    const n = new Set(v.rows.map(r => r.tbl + "/" + r.row_id)).size;
+    const btn = i === 0
+      ? ""
+      : `<button type="button" class="btn" data-restore="${v.lastId}" data-when="${esc(when)}" data-title="${esc(title)}"
+           aria-label="Restore to the version from ${esc(when)}: ${esc(title)}">Restore</button>`;
+    return `<div class="ver${i === 0 ? " now" : ""}">
+      <div class="ver-top"><div class="m">
+        ${i === 0 ? `<span class="tag">Current version</span>` : ""}
+        <b>${esc(title)}</b>
+        <span>${esc(when)}${who ? " · " + esc(who) : ""}</span></div>${btn}</div>
+      <details><summary>${v.baseline ? (n===1 ? "1 record, as it stood when history was turned on" : `${n} records, as they stood when history was turned on`)
+        : `${n} record${n===1?"":"s"} changed`}</summary><ul>${items}</ul></details>
+    </div>`;
+  };
+
+  // headings by day, like the Changes panel
+  let lastDay = null;
+  const list = vers.map((v,i) => {
+    const d = new Date(v.lastAt);
+    const day = d.toLocaleDateString(undefined, {weekday:"long", month:"long", day:"numeric", year:"numeric"});
+    const head = day !== lastDay ? `<div class="grp" role="heading" aria-level="3">${esc(day)}</div>` : "";
+    lastDay = day;
+    return head + verHtml(v, i);
+  }).join("");
+
+  document.getElementById("dBody").innerHTML = intro + `<div class="list">${list}</div>` +
+    (histMore ? `<button type="button" class="btn" id="histOlder">Show older versions</button>` : "");
+
+  document.querySelectorAll("#dBody [data-restore]").forEach(b => b.onclick = () =>
+    restoreVersion(+b.dataset.restore, b.dataset.when, b.dataset.title, vers.findIndex(v => v.lastId === +b.dataset.restore)));
+  const older = document.getElementById("histOlder");
+  if (older) older.onclick = async () => {
+    older.disabled = true; older.textContent = "Loading…";
+    try { await histLoad(true); paintHistory(); }
+    catch(e){ older.disabled = false; older.textContent = "Couldn't load. Try again"; }
+  };
+}
+async function restoreVersion(target, when, title, newer){
+  if (!state.canEdit || !sb) return;
+  const ask = `Restore the calendar to the version from ${when}?\n\n“${title}”\n\n` +
+    `${newer === 1 ? "The 1 save" : `The ${newer} saves`} made after it will be rolled back. ` +
+    `This restore is kept as a new version, so it can be reversed from this same list.`;
+  if (!confirm(ask)) return;
+  newChangeTag(`Restored the version from ${when}`);
+  const {data, error} = await sb.rpc("restore_to", {target});
+  if (error){
+    showToast("Could not restore: " + (error.message || "unknown error"), false);
+    return;
+  }
+  undoStack = []; undoCur = null; saveUndo(); paintUndo();   // those saves are no longer the latest
+  showToast(data ? `Restored the version from ${when}. ${data} record${data===1?"":"s"} changed.`
+                 : `Already matched the version from ${when}. Nothing needed changing.`, false);
+  try { await histLoad(false); paintHistory(); } catch(e){}
+}
+document.getElementById("historyBtn").onclick = () => { if (okToReplace()) openHistory(); };
+// while the panel is open, pick up saves from this or any other computer
+let histPokeTimer = null;
+function histPoke(){
+  if (!drawer.classList.contains("on") || document.getElementById("dTitle").textContent !== "Version history") return;
+  clearTimeout(histPokeTimer);
+  histPokeTimer = setTimeout(async () => {
+    const open = [...document.querySelectorAll("#dBody details[open]")].length;
+    if (open || histMore) return;   // don't collapse what someone is reading, or drop loaded pages
+    try { await histLoad(false); paintHistory(); } catch(e){}
+  }, 800);
+}
 
 /* ---------- export ---------- */
 function buildCSV(){
@@ -2473,6 +2692,8 @@ function setSignedIn(on, email){
   role.title = on ? "Signed in as "+email : "Sign in to reserve rooms and mark changes.";
   authBtn.textContent = on ? "Sign out" : "Sign in to edit";
   document.getElementById("newBtn").classList.toggle("hidden", !on);
+  document.getElementById("historyBtn").classList.toggle("hidden", !on);
+  if (!on && drawer.classList.contains("on") && document.getElementById("dTitle").textContent === "Version history") closeDrawer();
   paintUndo(); render();
 }
 
@@ -2536,7 +2757,7 @@ authBtn.onclick = async ()=>{
     authBtn.classList.add("hidden");
     return;
   }
-  sb = window.supabase.createClient(cfg.supabaseUrl, cfg.supabaseAnonKey);
+  sb = window.supabase.createClient(cfg.supabaseUrl, cfg.supabaseAnonKey, {global:{fetch:taggedFetch}});
   state.db = withUndo(makeDb(sb));
 
   const {data:{session}} = await sb.auth.getSession();
@@ -2545,17 +2766,17 @@ authBtn.onclick = async ()=>{
 
   state.db.collection("rooms").onSnapshot(snap=>{
     state.rooms = new Map(snap.docs.map(d=>[d.id, d.data()]));
-    rebuildRooms(); render();
+    rebuildRooms(); render(); histPoke();
   });
   state.db.collection("exceptions").onSnapshot(snap=>{
     state.exceptions = new Map(snap.docs.map(d=>[d.id, d.data()]));
     snap.docs.forEach(d => state.stamps.set("ex:"+d.id, d.updatedAt));
-    render();
+    render(); histPoke();
   });
   state.db.collection("reservations").onSnapshot(snap=>{
     state.reservations = new Map(snap.docs.map(d=>[d.id, d.data()]));
     snap.docs.forEach(d => state.stamps.set("res:"+d.id, d.updatedAt));
-    render();
+    render(); histPoke();
   });
 })();
 </script>

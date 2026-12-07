@@ -4,6 +4,9 @@
 -- Two tables, each storing its records whole as jsonb so the app's own data
 -- shapes survive a round trip untouched. The weekly master schedule is NOT
 -- here: it is compiled into index.html from the department spreadsheet.
+--
+-- After this, run history.sql to turn on version history (every save kept,
+-- with restore from the History button).
 
 create table if not exists public.exceptions (
   id          text primary key,          -- "<block id>__<date>", one per changed occurrence
